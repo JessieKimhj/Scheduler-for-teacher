@@ -1,9 +1,60 @@
 import React, { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
-import { collection, getDocs, doc, addDoc, updateDoc, runTransaction, deleteDoc } from 'firebase/firestore';
+import { collection, getDocs, getDoc, query, where, doc, addDoc, updateDoc, runTransaction, deleteDoc } from 'firebase/firestore';
 import { db } from '../firebase';
 // 요일 인덱스 매핑
 const weekDays = ['일', '월', '화', '수', '목', '금', '토'];
+
+// Firestore에서 가져온 필드가 Date 또는 Timestamp인 경우 모두 Date로 통일합니다.
+function normalizeDate(value) {
+  if (value instanceof Date) return value;
+  if (value?.toDate instanceof Function) return value.toDate();
+  return new Date(value);
+}
+
+// 주 단위로 날짜를 밀어야 할 때 사용합니다.
+function addWeeks(date, weeks) {
+  const result = new Date(date);
+  result.setDate(result.getDate() + weeks * 7);
+  return result;
+}
+
+// 시작 시간 기준으로 레슨 목록을 정렬합니다.
+function sortLessonsByStart(lessons) {
+  return [...lessons].sort((a, b) => normalizeDate(a.start) - normalizeDate(b.start));
+}
+
+// 레슨 제목 끝의 숫자 회차를 분리해서 기본 제목만 남깁니다.
+function buildTitleBase(title) {
+  return title?.replace(/\s*\d+$/, '').trim() || '';
+}
+
+// 같은 패키지 내 남은 레슨에 대해 회차 제목을 1부터 다시 붙입니다.
+function renameLessonTitles(lessons, name) {
+  lessons.forEach((lesson, index) => {
+    const baseTitle = buildTitleBase(lesson.title || name);
+    lesson.title = `${baseTitle} ${index + 1}`;
+  });
+}
+
+// 학생 문서를 조회합니다.
+async function fetchStudent(db, studentId) {
+  const studentRef = doc(db, 'students', studentId);
+  const snapshot = await getDoc(studentRef);
+  return snapshot.exists() ? snapshot.data() : null;
+}
+
+// 특정 학생의 레슨들을 모두 조회합니다.
+async function fetchLessonsByStudent(db, studentId) {
+  const lessonsQuery = query(collection(db, 'lessons'), where('studentId', '==', studentId));
+  const lessonsSnapshot = await getDocs(lessonsQuery);
+  return lessonsSnapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+}
+
+// 같은 패키지 번호를 가진 레슨들만 추출하고 시작일 기준으로 정렬합니다.
+function getPackageLessons(lessons, packageNumber) {
+  return sortLessonsByStart(lessons.filter(lesson => lesson.packageNumber === packageNumber));
+}
 
 /**
  * baseDate 이후에 가능한 수업 요일 중 가장 가까운 날짜를 반환
@@ -54,134 +105,51 @@ function getNextLessonDate(baseDate, lessonTimes, frequency) {
 
 
 
-async function handleLessonCancel(event, db) {
+// 레슨 취소를 처리하는 메인 함수입니다.
+// cancelType이 'same-day-cancel'이면 횟수 차감 취소, 'cancelled'이면 횟수 미차감 취소를 적용합니다.
+async function handleLessonCancel(event, db, cancelType = 'cancelled') {
   try {
-    console.log('handleLessonCancel 시작:', event);
-    const cancelledStart = event.start instanceof Date ? event.start : event.start.toDate();
+    const cancelledStart = normalizeDate(event.start);
     const studentId = event.studentId;
     const cancelledPackageNumber = event.packageNumber || 1;
+    const isCountDeducted = cancelType === 'same-day-cancel';
 
-    console.log('취소 정보:', { studentId, cancelledPackageNumber });
-
-    // 학생 정보 가져오기
-    const studentSnapshot = await getDocs(collection(db, 'students'));
-    const student = studentSnapshot.docs.find(doc => doc.id === studentId)?.data();
-    console.log('학생 정보:', student);
-    
+    const student = await fetchStudent(db, studentId);
     if (!student) {
-      console.error('학생 정보를 찾을 수 없습니다.');
-      return;
+      throw new Error('학생 정보를 찾을 수 없습니다.');
     }
-    
-    const {
-      numberOfPackage = 4,
-      lessonTimes = [],
-      lessonDuration = 50,
-      name = '',
-      frequency = 'weekly-1',
-    } = student;
 
-    // 1. 모든 레슨 가져오기
-    const lessonsSnapshot = await getDocs(collection(db, 'lessons'));
-    const allLessons = lessonsSnapshot.docs
-      .map(doc => ({ id: doc.id, ...doc.data() }))
-      .filter(l => l.studentId === studentId)
-      .sort((a, b) => {
-        const aStart = a.start instanceof Date ? a.start : a.start.toDate();
-        const bStart = b.start instanceof Date ? b.start : b.start.toDate();
-        return aStart - bStart;
-      });
-    
-    // 2. 취소된 레슨 삭제
-    console.log('레슨 삭제 시작:', event.id);
-    await deleteDoc(doc(db, 'lessons', event.id));
-    console.log('레슨 삭제 완료');
-    
-    // 3. 해당 패키지의 레슨들 필터링 (취소된 레슨 제외)
-    let packageLessons = allLessons
-      .filter(l => l.packageNumber === cancelledPackageNumber && l.id !== event.id)
-      .sort((a, b) => {
-        const aStart = a.start instanceof Date ? a.start : a.start.toDate();
-        const bStart = b.start instanceof Date ? b.start : b.start.toDate();
-        return aStart - bStart;
-      });
-    
-    console.log('패키지 레슨들:', packageLessons.length, '개');
-    console.log('필요한 레슨 수:', numberOfPackage);
+    const { name = '' } = student;
+    const allLessons = await fetchLessonsByStudent(db, studentId);
+    const packageLessons = getPackageLessons(allLessons, cancelledPackageNumber);
+    const selectedIndex = packageLessons.findIndex(lesson => lesson.id === event.id);
 
-    // 4. 취소된 레슨 날짜를 기준으로 설정
-    let baseDate = new Date(cancelledStart);
-    console.log('취소된 레슨 날짜:', baseDate);
-    console.log('취소된 레슨 날짜 (7월 21일이어야 함):', baseDate.getMonth() + 1, '월', baseDate.getDate(), '일');
-
-    // 5. 부족한 레슨 생성
-    console.log('레슨 생성 시작. 현재:', packageLessons.length, '필요:', numberOfPackage);
-    
-    // 새로 생성할 레슨들을 별도 배열로 관리
-    const newLessons = [];
-    while (packageLessons.length + newLessons.length < numberOfPackage) {
-      console.log('새 레슨 생성 중...', packageLessons.length + newLessons.length + 1, '번째');
-      const nextDate = getNextLessonDate(baseDate, lessonTimes, frequency);
-      console.log('다음 레슨 날짜:', nextDate);
-      
-      const newStart = new Date(nextDate);
-      const newEnd = new Date(newStart);
-      newEnd.setMinutes(newEnd.getMinutes() + lessonDuration);
-
-      const newLesson = {
-        studentId: studentId,
-        title: `${name} ${packageLessons.length + newLessons.length + 1}`,
-        start: newStart,
-        end: newEnd,
-        status: 'scheduled',
-        isTrial: false,
-        isSecondPackage: cancelledPackageNumber > 1,
-        isPaid: false,
-        packageNumber: cancelledPackageNumber,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-      
-      newLessons.push(newLesson);
-      baseDate = newStart; // 다음 레슨 계산을 위한 기준 날짜 업데이트
+    if (selectedIndex === -1) {
+      throw new Error('선택한 패키지 레슨을 찾을 수 없습니다.');
     }
-    
-    // 기존 레슨과 새 레슨 합치기
-    packageLessons = [...packageLessons, ...newLessons];
-    console.log('레슨 생성 완료. 총:', packageLessons.length, '개 (기존:', packageLessons.length - newLessons.length, ', 새로생성:', newLessons.length, ')');
 
-    // 6. 회차 번호 재정렬
-    packageLessons.forEach((lesson, index) => {
-      const oldTitle = lesson.title;
-      const newTitle = lesson.title.replace(/\d+$/, (index + 1).toString());
-      lesson.title = newTitle;
-      console.log(`회차 ${index + 1}: ${oldTitle} -> ${newTitle}`);
-    });
-    console.log('회차 번호 재정렬 완료');
-
-    // 7. DB 업데이트
-    const batchUpdates = [];
-    for (const lesson of packageLessons) {
-      if (lesson.id) {
-        // 기존 레슨 업데이트
-        batchUpdates.push(
-          updateDoc(doc(db, 'lessons', lesson.id), {
-            title: lesson.title,
-            start: lesson.start,
-            end: lesson.end,
+    if (isCountDeducted) {
+      // 횟수 차감 취소: 해당 회차만 삭제합니다.
+      await deleteDoc(doc(db, 'lessons', event.id));
+    } else {
+      // 횟수 미차감 취소: 선택된 회차 이후의 모든 레슨(현재 패키지 + 다음 패키지 이상)을 1주일씩 뒤로 밀어 예약을 유지합니다.
+      const lessonsToShift = packageLessons.slice(selectedIndex);
+      // 더 높은 packageNumber의 모든 레슨(반투명 포함)도 함께 밀기
+      const higherPackageLessons = allLessons.filter(lesson => lesson.packageNumber > cancelledPackageNumber);
+      const allLessonsToShift = [...lessonsToShift, ...higherPackageLessons];
+      
+      await Promise.all(
+        allLessonsToShift.map(lesson => {
+          const newStart = addWeeks(normalizeDate(lesson.start), 1);
+          const newEnd = addWeeks(normalizeDate(lesson.end), 1);
+          return updateDoc(doc(db, 'lessons', lesson.id), {
+            start: newStart,
+            end: newEnd,
             updatedAt: new Date(),
-          })
-        );
-      } else {
-        // 새 레슨 추가
-        batchUpdates.push(addDoc(collection(db, 'lessons'), lesson));
-      }
+          });
+        })
+      );
     }
-    console.log('DB 업데이트 시작. 배치 작업 수:', batchUpdates.length);
-    if (batchUpdates.length > 0) {
-      await Promise.all(batchUpdates);
-    }
-    console.log('DB 업데이트 완료');
   } catch (error) {
     console.error('handleLessonCancel 에러:', error);
     alert('취소 처리 중 오류가 발생했습니다: ' + error.message);
@@ -278,10 +246,10 @@ const LessonModal = ({ slot, event, students = [], onClose, onSave }) => {
           transaction.set(newLessonRef, lessonData);
         });
       } else {
-        // 취소 선택 시 레슨 취소 처리
+        // 레슨 수정 모드: 상태가 취소로 선택된 경우 취소 전용 로직을 실행합니다.
         if (formData.status === 'cancelled' || formData.status === 'same-day-cancel') {
-          console.log('취소 처리 시작:', event);
-          await handleLessonCancel(event, db);
+          console.log('취소 처리 시작:', event, 'cancelType=', formData.status);
+          await handleLessonCancel(event, db, formData.status);
           console.log('취소 처리 완료');
         } else {
           const lessonData = {
@@ -520,8 +488,8 @@ const LessonModal = ({ slot, event, students = [], onClose, onSave }) => {
                   required
                 >
                   <option value="scheduled">--</option>
-                  <option value="cancelled">취소</option>
-                  <option value="same-day-cancel">당일캔슬</option>
+                  <option value="cancelled">취소(횟수 미차감)</option>
+                  <option value="same-day-cancel">당일캔슬(횟수 차감)</option>
                 </select>
               </div>
               
