@@ -134,7 +134,7 @@ async function handleLessonCancel(event, db, cancelType = 'cancelled') {
     } else {
       // 횟수 미차감 취소: 선택된 회차 이후의 모든 레슨(현재 패키지 + 다음 패키지 이상)을 1주일씩 뒤로 밀어 예약을 유지합니다.
       const lessonsToShift = packageLessons.slice(selectedIndex);
-      // 더 높은 packageNumber의 모든 레슨(반투명 포함)도 함께 밀기
+      // 더 높은 packageNumber의 모든 레슨(반투명 포함)도 함께 밀어야 합니다.
       const higherPackageLessons = allLessons.filter(lesson => lesson.packageNumber > cancelledPackageNumber);
       const allLessonsToShift = [...lessonsToShift, ...higherPackageLessons];
       
